@@ -1,0 +1,114 @@
+{
+  "started_utc": "2026-09-10T13:02:55.510381+00:00",
+  "configuration": {
+    "count": 100,
+    "message": "Halo",
+    "kyra_url": "http://127.0.0.1:8080/benchmark/message",
+    "lhm_url": "http://127.0.0.1:8085/data.json",
+    "interval": 0.5,
+    "baseline_seconds": 10,
+    "timeout": 120,
+    "output_dir": "benchmark_results"
+  },
+  "sensor_sources": {
+    "cpu_power_w": "/intelcpu/0/power/0",
+    "gpu_power_w": "/gpu-nvidia/0/power/0",
+    "cpu_temp_c": "/intelcpu/0/temperature/8",
+    "gpu_temp_c": "/gpu-nvidia/0/temperature/0",
+    "cpu_load_pct": "/intelcpu/0/load/0",
+    "gpu_load_pct": "/gpu-nvidia/0/load/0",
+    "cpu_clock_mhz": "/intelcpu/0/clock/1",
+    "gpu_clock_mhz": "/gpu-nvidia/0/clock/0",
+    "gpu_fan_rpm": "/gpu-nvidia/0/fan/1"
+  },
+  "requests": {
+    "requested": 100,
+    "successful": 100,
+    "failed": 0
+  },
+  "duration_seconds": 265.422,
+  "throughput_messages_per_second": 0.3768,
+  "latency_seconds": {
+    "mean": 2.654,
+    "p50": 2.656,
+    "min": 2.64,
+    "max": 2.719
+  },
+  "power_cpu_w": {
+    "baseline_mean": 11.18,
+    "workload_mean": 19.808,
+    "increase_from_baseline": 8.628,
+    "workload_max": 44.6,
+    "workload_energy_wh": 1.458839,
+    "energy_per_successful_message_wh": 0.01458839
+  },
+  "power_gpu_w": {
+    "baseline_mean": 33.08,
+    "workload_mean": 102.521,
+    "increase_from_baseline": 69.441,
+    "workload_max": 107.3,
+    "workload_energy_wh": 7.550854,
+    "energy_per_successful_message_wh": 0.07550854
+  },
+  "temperature_cpu_c": {
+    "baseline_mean": 65.7,
+    "workload_mean": 70.529,
+    "increase_from_baseline": 4.829,
+    "workload_max": 83.0,
+    "workload_c_hours": 5.191994,
+    "c_hours_per_successful_message": 0.05191994
+  },
+  "temperature_gpu_c": {
+    "baseline_mean": 42.0,
+    "workload_mean": 61.369,
+    "increase_from_baseline": 19.369,
+    "workload_max": 63.0,
+    "workload_c_hours": 4.518415,
+    "c_hours_per_successful_message": 0.04518415
+  },
+  "cpu_load_pct": {
+    "baseline_mean": 5.09,
+    "workload_mean": 14.064,
+    "increase_from_baseline": 8.974,
+    "workload_max": 49.7,
+    "workload_pct_hours": 1.036208,
+    "pct_hours_per_successful_message": 0.01036208
+  },
+  "gpu_load_pct": {
+    "baseline_mean": 9.8,
+    "workload_mean": 92.109,
+    "increase_from_baseline": 82.309,
+    "workload_max": 98.0,
+    "workload_pct_hours": 6.785312,
+    "pct_hours_per_successful_message": 0.06785312
+  },
+  "cpu_clock_mhz": {
+    "baseline_mean": 4233.24,
+    "workload_mean": 4202.326,
+    "increase_from_baseline": -30.914,
+    "workload_max": 4393.0,
+    "workload_mhz_hours": 309.313235,
+    "mhz_hours_per_successful_message": 3.09313235
+  },
+  "gpu_clock_mhz": {
+    "baseline_mean": 1200.4,
+    "workload_mean": 1908.073,
+    "increase_from_baseline": 707.673,
+    "workload_max": 1927.0,
+    "workload_mhz_hours": 140.455943,
+    "mhz_hours_per_successful_message": 1.40455943
+  },
+  "gpu_fan_rpm": {
+    "baseline_mean": 0.0,
+    "workload_mean": 1233.847,
+    "increase_from_baseline": 1233.847,
+    "workload_max": 1435.0,
+    "workload_rpm_hours": 90.891278,
+    "rpm_hours_per_successful_message": 0.90891278
+  },
+  "telemetry": {
+    "baseline_samples": 20,
+    "workload_samples": 531,
+    "errors": []
+  }
+}
