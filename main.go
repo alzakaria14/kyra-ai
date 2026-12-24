@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -14,7 +16,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 	"time"
@@ -23,8 +24,8 @@ import (
 )
 
 type Config struct {
-	Port, DSN, WAURL, WASession, OllamaURL, OllamaModel, RajaKey, RajaURL, RajaCouriers, OriginCity, OriginAddress, XenditKey, XenditToken, SuccessURL, FailureURL string
-	MessageQueueSize                                                                                                                                               int
+	Port, DSN, WAURL, WAKey, WAFrom, WASecret, Public, OllamaURL, OllamaModel, RajaKey, RajaURL, RajaCouriers, OriginCity, OriginAddress, NPURL, MID, MerchantKey, Callback, Notification, BillingEmail string
+	MessageQueueSize                                                                                                                                                                                    int
 }
 type App struct {
 	db           *sql.DB
@@ -92,18 +93,15 @@ func (f customerForm) any() bool {
 func (e *cityNotFoundError) Error() string { return "kota tujuan tidak ditemukan di master kota" }
 
 type inboundMessage struct {
-	Session string `json:"session"`
-	From    string `json:"from"`
-	Message string `json:"message"`
+	Event   string
+	Number  struct{ Phone string }
+	Message struct {
+		From, Text string
+		Chat       string `json:"chat_jid"`
+	}
 }
 type queuedMessage struct {
 	Phone, Body string
-}
-type xenditEvent struct {
-	ID         string `json:"id"`
-	ExternalID string `json:"external_id"`
-	Status     string `json:"status"`
-	InvoiceURL string `json:"invoice_url"`
 }
 
 func main() {
@@ -113,8 +111,10 @@ func main() {
 		usage()
 		return
 	}
-	if os.Args[1] == "scan" {
-		scanQR(cfg)
+	if os.Args[1] == "urls" {
+		fmt.Println("WhatsApp:", cfg.Public+"/webhook/whatsapp")
+		fmt.Println("Callback:", cfg.Callback)
+		fmt.Println("Notification:", cfg.Notification)
 		return
 	}
 	if cfg.DSN == "" {
@@ -141,6 +141,7 @@ func main() {
 	case "history":
 		must(a.historyCmd(os.Args[2:]))
 	case "order":
+		must(a.expireOrders())
 		must(a.orderCmd(os.Args[2:]))
 	default:
 		usage()
@@ -148,7 +149,31 @@ func main() {
 }
 
 func config() Config {
-	return Config{Port: env("PORT", "8080"), DSN: os.Getenv("MYSQL_DSN"), WAURL: strings.TrimRight(env("WHATSAPP_BASE_URL", "http://localhost:5001"), "/"), WASession: env("WHATSAPP_SESSION", "kyra"), OllamaURL: strings.TrimRight(env("OLLAMA_BASE_URL", "http://localhost:11434"), "/"), OllamaModel: env("OLLAMA_MODEL", "qwen3:4b-instruct-2507-q8_0"), RajaKey: os.Getenv("RAJAONGKIR_API_KEY"), RajaURL: strings.TrimRight(env("RAJAONGKIR_BASE_URL", "https://rajaongkir.komerce.id/api/v1"), "/"), RajaCouriers: env("RAJAONGKIR_COURIERS", "jne:jnt:sicepat:ide:sap:ninja:tiki:lion:anteraja:pos:ncs:rex:rpx:sentral:star:wahana:dse"), OriginCity: os.Getenv("STORE_ORIGIN_CITY_ID"), OriginAddress: os.Getenv("STORE_ORIGIN_ADDRESS"), XenditKey: os.Getenv("XENDIT_SECRET_KEY"), XenditToken: os.Getenv("XENDIT_CALLBACK_TOKEN"), SuccessURL: os.Getenv("XENDIT_SUCCESS_REDIRECT_URL"), FailureURL: os.Getenv("XENDIT_FAILURE_REDIRECT_URL"), MessageQueueSize: envInt("MESSAGE_QUEUE_SIZE", 100)}
+	public := strings.TrimRight(os.Getenv("PUBLIC_BASE_URL"), "/")
+	key := os.Getenv("WHATSAPP_API_KEY")
+	return Config{
+		Port:             env("PORT", "8080"),
+		DSN:              os.Getenv("MYSQL_DSN"),
+		WAURL:            strings.TrimRight(env("WHATSAPP_BASE_URL", "https://whatsapp.alfapublisher.id"), "/"),
+		WAKey:            key,
+		WAFrom:           normalPhone(os.Getenv("WHATSAPP_FROM")),
+		WASecret:         env("WHATSAPP_WEBHOOK_SECRET", key),
+		Public:           public,
+		OllamaURL:        strings.TrimRight(env("OLLAMA_BASE_URL", "http://localhost:11434"), "/"),
+		OllamaModel:      env("OLLAMA_MODEL", "qwen3:4b-instruct-2507-q8_0"),
+		RajaKey:          os.Getenv("RAJAONGKIR_API_KEY"),
+		RajaURL:          strings.TrimRight(env("RAJAONGKIR_BASE_URL", "https://rajaongkir.komerce.id/api/v1"), "/"),
+		RajaCouriers:     env("RAJAONGKIR_COURIERS", "jne:jnt:sicepat:ide:sap:ninja:tiki:lion:anteraja:pos:ncs:rex:rpx:sentral:star:wahana:dse"),
+		OriginCity:       os.Getenv("STORE_ORIGIN_CITY_ID"),
+		OriginAddress:    os.Getenv("STORE_ORIGIN_ADDRESS"),
+		NPURL:            strings.TrimRight(env("NICEPAY_BASE_URL", "https://dev.nicepay.co.id"), "/"),
+		MID:              os.Getenv("NICEPAY_IMID"),
+		MerchantKey:      os.Getenv("NICEPAY_MERCHANT_KEY"),
+		Callback:         env("NICEPAY_CALLBACK_URL", public+"/payment/nicepay/return"),
+		Notification:     env("NICEPAY_NOTIFICATION_URL", public+"/payments/nicepay/notification"),
+		BillingEmail:     os.Getenv("NICEPAY_BILLING_EMAIL"),
+		MessageQueueSize: envInt("MESSAGE_QUEUE_SIZE", 100),
+	}
 }
 func env(k, d string) string {
 	if v := os.Getenv(k); v != "" {
@@ -176,7 +201,7 @@ func usage() {
 Perintah:
   kyra migrate                         membuat/memperbarui tabel MySQL
   kyra serve                           menjalankan webhook di PORT
-  kyra scan [nama-sesi]                membuka halaman QR WhatsApp
+  kyra urls                            tampilkan URL integrasi
   kyra product list
   kyra product add <sku> <nama> <harga> <berat_gram> <deskripsi>
   kyra product edit <sku> <nama> <harga> <berat_gram> <deskripsi>
@@ -240,6 +265,9 @@ func (a *App) migrate() error {
 		return err
 	}
 	if err = a.backfillCustomerForms(); err != nil {
+		return err
+	}
+	if err = a.migratePayments(); err != nil {
 		return err
 	}
 	fmt.Println("Migrasi selesai.")
@@ -315,18 +343,6 @@ func (a *App) ensureCustomerColumn(name, definition string) error {
 	}
 	_, err = a.db.Exec("ALTER TABLE customers ADD COLUMN " + name + " " + definition)
 	return err
-}
-
-func scanQR(cfg Config) {
-	session := cfg.WASession
-	if len(os.Args) > 2 && strings.TrimSpace(os.Args[2]) != "" {
-		session = os.Args[2]
-	}
-	target := cfg.WAURL + "/session/start?session=" + url.QueryEscape(session)
-	fmt.Println("Pindai QR WhatsApp di:", target)
-	if err := exec.Command("rundll32", "url.dll,FileProtocolHandler", target).Start(); err != nil {
-		fmt.Println("Browser tidak dibuka otomatis; buka URL di atas secara manual.")
-	}
 }
 
 func (a *App) productCmd(args []string) error {
@@ -635,7 +651,7 @@ func (a *App) orderCmd(args []string) error {
 	var status string
 	var total int64
 	var link sql.NullString
-	err := a.db.QueryRow("SELECT status,total,xendit_invoice_url FROM orders WHERE id=?", id).Scan(&status, &total, &link)
+	err := a.db.QueryRow("SELECT status,total,payment_url FROM orders WHERE id=?", id).Scan(&status, &total, &link)
 	if err != nil {
 		return err
 	}
@@ -656,15 +672,19 @@ func (a *App) orderCmd(args []string) error {
 }
 
 func (a *App) serve() error {
+	if err := a.resolveSender(); err != nil {
+		return err
+	}
 	a.startMessageWorker()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
 	mux.HandleFunc("/benchmark/message", a.benchmarkMessage)
 	mux.HandleFunc("/benchmark/remembering", a.benchmarkRememberingMessage)
-	mux.HandleFunc("/webhook/message", a.messageWebhook)
-	mux.HandleFunc("/webhook/session", a.sessionWebhook)
-	mux.HandleFunc("/webhook/xendit", a.xenditWebhook)
-	s := &http.Server{Addr: ":" + a.cfg.Port, Handler: logging(mux), ReadHeaderTimeout: 10 * time.Second}
+	mux.HandleFunc("/webhook/whatsapp", a.messageWebhook)
+	mux.HandleFunc("/payments/nicepay/notification", a.notification)
+	mux.HandleFunc("/payment/nicepay/return", paymentReturn)
+	go a.expiryWorker()
+	s := &http.Server{Addr: ":" + a.cfg.Port, Handler: logging(mux), ReadTimeout: 15 * time.Second, ReadHeaderTimeout: 10 * time.Second}
 	log.Printf("Kyra berjalan di http://localhost:%s (antrian pesan: %d)", a.cfg.Port, a.cfg.MessageQueueSize)
 	return s.ListenAndServe()
 }
@@ -871,18 +891,31 @@ func (a *App) messageWebhook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", 405)
 		return
 	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err != nil {
+		w.WriteHeader(413)
+		return
+	}
+	mac := hmac.New(sha256.New, []byte(a.cfg.WASecret))
+	mac.Write(body)
+	if a.cfg.WASecret == "" || !hmac.Equal([]byte(fmt.Sprintf("sha256=%x", mac.Sum(nil))), []byte(r.Header.Get("X-Webhook-Signature"))) {
+		w.WriteHeader(403)
+		return
+	}
 	var in inboundMessage
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&in); err != nil {
-		http.Error(w, "invalid JSON", http.StatusBadRequest)
+	if json.Unmarshal(body, &in) != nil {
+		w.WriteHeader(400)
 		return
 	}
-	// Gateway juga mengirim event media tanpa caption atau event WhatsApp lain
-	// yang tidak memiliki teks. Event ini bukan pesan yang dapat dijawab agent.
-	if strings.TrimSpace(in.Message) == "" {
-		w.WriteHeader(http.StatusNoContent)
+	if a.cfg.WAFrom == "" || a.cfg.WAKey == "" {
+		w.WriteHeader(503)
 		return
 	}
-	phone := normalPhone(in.From)
+	if in.Event != "message.received" || normalPhone(in.Number.Phone) != a.cfg.WAFrom || strings.HasSuffix(in.Message.Chat, "@g.us") || strings.TrimSpace(in.Message.Text) == "" {
+		w.WriteHeader(204)
+		return
+	}
+	phone := normalPhone(in.Message.From)
 	if phone == "" {
 		http.Error(w, "invalid sender", 400)
 		return
@@ -891,7 +924,7 @@ func (a *App) messageWebhook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "message queue unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	if !a.enqueueMessage(phone, in.Message) {
+	if !a.enqueueMessage(phone, in.Message.Text) {
 		// Jangan hilangkan pesan saat antrean penuh. Gateway dapat mencoba ulang
 		// setelah menerima status 503 ini.
 		http.Error(w, "message queue full", http.StatusServiceUnavailable)
@@ -899,60 +932,6 @@ func (a *App) messageWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
-func (a *App) sessionWebhook(w http.ResponseWriter, r *http.Request) {
-	w.WriteHeader(http.StatusNoContent)
-}
-func (a *App) xenditWebhook(w http.ResponseWriter, r *http.Request) {
-	if r.Method != "POST" {
-		http.Error(w, "method not allowed", 405)
-		return
-	}
-	if a.cfg.XenditToken != "" && r.Header.Get("x-callback-token") != a.cfg.XenditToken {
-		http.Error(w, "unauthorized", 401)
-		return
-	}
-	var e xenditEvent
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&e); err != nil {
-		http.Error(w, "invalid json", 400)
-		return
-	}
-	status := map[string]string{"PAID": "paid", "EXPIRED": "expired", "FAILED": "failed"}[strings.ToUpper(e.Status)]
-	if status != "" {
-		var orderID, customerID int64
-		var phone string
-		err := a.db.QueryRow(`SELECT o.id,c.id,c.phone
-			FROM orders o JOIN customers c ON c.id=o.customer_id
-			WHERE o.xendit_invoice_id=? OR o.xendit_external_id=? LIMIT 1`, e.ID, e.ExternalID).Scan(&orderID, &customerID, &phone)
-		if err == sql.ErrNoRows {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		if err != nil {
-			http.Error(w, "db error", 500)
-			return
-		}
-		result, err := a.db.Exec(`UPDATE orders
-			SET status=?, xendit_invoice_url=COALESCE(NULLIF(?,''),xendit_invoice_url)
-			WHERE id=? AND status IN ('draft','awaiting_payment')`, status, e.InvoiceURL, orderID)
-		if err != nil {
-			http.Error(w, "db error", 500)
-			return
-		}
-		changed, _ := result.RowsAffected()
-		if changed > 0 {
-			message := paymentStatusMessage(status)
-			ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-			if sendErr := a.sendWA(ctx, phone, message); sendErr != nil {
-				log.Printf("notifikasi pembayaran ke %s gagal: %v", phone, sendErr)
-			} else if saveErr := a.saveMessage(customerID, "outbound", message); saveErr != nil {
-				log.Printf("riwayat notifikasi pembayaran gagal disimpan: %v", saveErr)
-			}
-			cancel()
-		}
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
 func paymentStatusMessage(status string) string {
 	switch status {
 	case "expired":
@@ -1514,16 +1493,6 @@ func (a *App) latestDraft(customerID int64) (OrderSummary, error) {
 	return summary, rows.Err()
 }
 
-func (a *App) createInvoiceForDraft(ctx context.Context, c Customer, draft OrderSummary) (string, error) {
-	external := fmt.Sprintf("kyra-%d-%d", draft.ID, time.Now().Unix())
-	link, invoiceID, err := a.xenditInvoice(ctx, external, draft.Total, c.Phone, draft.RecipientName)
-	if err != nil {
-		return "", err
-	}
-	_, err = a.db.ExecContext(ctx, "UPDATE orders SET status='awaiting_payment',xendit_external_id=?,xendit_invoice_id=?,xendit_invoice_url=? WHERE id=? AND status='draft'", external, invoiceID, link, draft.ID)
-	return link, err
-}
-
 func orderConfirmationMessage(summary OrderSummary) string {
 	var b strings.Builder
 	b.WriteString("Berikut ringkasan pesananmu:\n")
@@ -1627,60 +1596,14 @@ func lowestQuote(quotes []shippingRate) (ShippingQuote, error) {
 	}
 	return ShippingQuote{Courier: strings.ToLower(best.Code), Service: best.Service, Cost: best.Cost}, nil
 }
-func (a *App) xenditInvoice(ctx context.Context, external string, amount int64, phone, name string) (string, string, error) {
-	if a.cfg.XenditKey == "" {
-		return "", "", errors.New("XENDIT_SECRET_KEY wajib diisi")
-	}
-	body := map[string]any{"external_id": external, "amount": amount, "currency": "IDR", "description": "Pembayaran pesanan Kyra " + external, "customer": map[string]string{"given_names": name, "mobile_number": "+" + phone}}
-	if a.cfg.SuccessURL != "" {
-		body["success_redirect_url"] = a.cfg.SuccessURL
-	}
-	if a.cfg.FailureURL != "" {
-		body["failure_redirect_url"] = a.cfg.FailureURL
-	}
-	var out struct {
-		ID         string `json:"id"`
-		InvoiceURL string `json:"invoice_url"`
-	}
-	headers := http.Header{}
-	headers.Set("Authorization", "Basic "+basicAuth(a.cfg.XenditKey+":"))
-	if err := a.postJSON(ctx, "https://api.xendit.co/v2/invoices", body, &out, headers); err != nil {
-		return "", "", err
-	}
-	if out.ID == "" || out.InvoiceURL == "" {
-		return "", "", errors.New("respons invoice Xendit tidak lengkap")
-	}
-	return out.InvoiceURL, out.ID, nil
-}
-func basicAuth(s string) string {
-	const table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-	var b strings.Builder
-	for i := 0; i < len(s); i += 3 {
-		n := int(s[i]) << 16
-		if i+1 < len(s) {
-			n |= int(s[i+1]) << 8
-		}
-		if i+2 < len(s) {
-			n |= int(s[i+2])
-		}
-		b.WriteByte(table[(n>>18)&63])
-		b.WriteByte(table[(n>>12)&63])
-		if i+1 < len(s) {
-			b.WriteByte(table[(n>>6)&63])
-		} else {
-			b.WriteByte('=')
-		}
-		if i+2 < len(s) {
-			b.WriteByte(table[n&63])
-		} else {
-			b.WriteByte('=')
-		}
-	}
-	return b.String()
-}
 func (a *App) sendWA(ctx context.Context, to, text string) error {
-	var out any
-	return a.postJSON(ctx, a.cfg.WAURL+"/message/send-text", map[string]any{"session": a.cfg.WASession, "to": to, "text": text}, &out, nil)
+	if a.cfg.WAKey == "" || a.cfg.WAFrom == "" {
+		return errors.New("isi WHATSAPP_API_KEY dan WHATSAPP_FROM")
+	}
+	h := http.Header{}
+	h.Set("X-API-Key", a.cfg.WAKey)
+	gateway := App{client: a.gatewayClient()}
+	return gateway.postJSON(ctx, a.cfg.WAURL+"/api/v1/messages", map[string]string{"from": a.cfg.WAFrom, "to": to, "text": text}, nil, h)
 }
 func (a *App) postJSON(ctx context.Context, target string, payload, out any, extra http.Header) error {
 	b, err := json.Marshal(payload)
@@ -1720,4 +1643,36 @@ func normalPhone(v string) string {
 		v = "62" + v[1:]
 	}
 	return v
+}
+
+func (a *App) gatewayClient() *http.Client {
+	client := *a.client
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &client
+}
+
+// Only select a sender automatically when the gateway account is unambiguous.
+func (a *App) resolveSender() error {
+	if a.cfg.WAKey == "" || a.cfg.WAFrom != "" {
+		return nil
+	}
+	req, err := http.NewRequest("GET", a.cfg.WAURL+"/api/v1/numbers", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("X-API-Key", a.cfg.WAKey)
+	res, err := a.gatewayClient().Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	var numbers struct{ Data []struct{ Phone string } }
+	if res.StatusCode != 200 || json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&numbers) != nil {
+		return fmt.Errorf("gagal membaca nomor WhatsApp (HTTP %d)", res.StatusCode)
+	}
+	if len(numbers.Data) != 1 || numbers.Data[0].Phone == "" {
+		return errors.New("pilih nomor aktif dengan WHATSAPP_FROM di .env")
+	}
+	a.cfg.WAFrom = normalPhone(numbers.Data[0].Phone)
+	return nil
 }

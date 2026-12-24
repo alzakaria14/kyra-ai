@@ -6,3 +6,4 @@ benchmark_results_remembering/
 *.md
 article/
 !README.md
+/kyra
