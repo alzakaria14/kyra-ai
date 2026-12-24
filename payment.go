@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+
 	"strconv"
 	"time"
 )
@@ -57,27 +58,32 @@ func (a *App) nicepay(ctx context.Context, path string, data map[string]string) 
 		return out, errors.New("permintaan NICEPAY gagal")
 	}
 	if out.ResultCd != "0000" {
-		return out, fmt.Errorf("NICEPAY resultCd %.8q", out.ResultCd)
+		return out, fmt.Errorf("NICEPAY %s resultCd %.8q", path, out.ResultCd)
 	}
 	return out, nil
 }
-func (a *App) createInvoiceForDraft(ctx context.Context, c Customer, d OrderSummary) (string, error) {
+func (a *App) createInvoiceForDraft(ctx context.Context, c Customer, d OrderSummary, ip, postal, agent string) (string, error) {
 	cfg := a.cfg
-	if cfg.MID == "" || cfg.MerchantKey == "" || !secureURL(cfg.NPURL) || !secureURL(cfg.Callback) || !secureURL(cfg.Notification) || d.Total <= 0 {
+	if cfg.MID == "" || cfg.MerchantKey == "" || !secureURL(cfg.NPURL) || d.Total <= 0 {
 		return "", errors.New("cek konfigurasi NICEPAY, URL HTTPS dan total")
+	}
+	if !secureURL(cfg.Callback) || !secureURL(cfg.Notification) {
+		return "", errors.New("NICEPAY memerlukan PUBLIC_BASE_URL HTTPS atau override URL callback dan notification HTTPS")
 	}
 	now := makassarNow()
 	expiry := now.Add(24 * time.Hour)
 	stamp := now.Format("20060102150405")
 	ref := fmt.Sprintf("K%dT%d", d.ID, now.UnixMilli())
 	amt := strconv.FormatInt(d.Total, 10)
-	cart, _ := json.Marshal(map[string]any{"count": 1, "item": []map[string]string{{"goods_id": ref, "goods_name": "Pesanan Kyra", "goods_detail": "Produk dan ongkir", "goods_amt": amt, "goods_quantity": "1"}}})
+	cart, _ := json.Marshal(map[string]any{"count": "1", "item": []map[string]any{{"goods_id": ref, "goods_name": "Pesanan Kyra", "goods_detail": "Produk dan ongkir", "goods_amt": amt, "goods_quantity": "1"}}})
 	payload := map[string]string{
-		"timestamp": stamp, "imid": cfg.MID, "paymethod": "00", "currency": "IDR", "amt": amt, "referenceno": ref, "callbackurl": cfg.Callback, "dbprocessurl": cfg.Notification,
-		"merchanttoken": token(stamp, cfg.MID, ref, amt, cfg.MerchantKey), "cartData": string(cart), "goodsNm": "Pesanan Kyra",
-		"billingNm": d.RecipientName, "billingPhone": c.Phone, "billingEmail": cfg.BillingEmail, "billingAddr": d.ShippingAddress, "billingcity": d.City, "billingState": c.Province, "billingCountry": "Indonesia",
-		"deliveryNm": d.RecipientName, "deliveryPhone": c.Phone, "deliveryAddr": d.ShippingAddress, "deliverycity": d.City, "deliveryState": c.Province, "deliveryCountry": "Indonesia",
-		"userSessionID": ref, "userLanguage": "id", "userAgent": "Kyra WhatsApp", "instmntType": "2", "instmntMon": "1", "recurrOpt": "0", "vacctValidDt": expiry.Format("20060102"), "vacctValidTm": expiry.Format("150405"),
+		"timeStamp": stamp, "iMid": cfg.MID, "payMethod": "00", "currency": "IDR", "amt": amt, "referenceNo": ref, "callBackUrl": cfg.Callback, "dbProcessUrl": cfg.Notification,
+		"merchantToken": token(stamp, cfg.MID, ref, amt, cfg.MerchantKey), "cartData": string(cart), "goodsNm": "Pesanan Kyra",
+		"billingNm": d.RecipientName, "billingPhone": c.Phone, "billingEmail": cfg.BillingEmail, "billingAddr": d.ShippingAddress, "billingCity": d.City, "billingState": c.Province, "billingCountry": "Indonesia",
+		"deliveryNm": d.RecipientName, "deliveryPhone": c.Phone, "deliveryAddr": d.ShippingAddress, "deliveryCity": d.City, "deliveryState": c.Province, "deliveryCountry": "Indonesia",
+		"description": "Pesanan Kyra " + ref, "bankCd": "", "mitraCd": "", "merFixAcctId": "",
+		"paymentExpDt": expiry.Format("20060102"), "paymentExpTm": expiry.Format("150405"), "payValidDt": expiry.Format("20060102"), "payValidTm": expiry.Format("150405"),
+		"userSessionID": ref, "userLanguage": "id", "userAgent": agent, "userIP": ip, "billingPostCd": postal, "deliveryPostCd": postal, "instmntType": "2", "instmntMon": "1", "recurrOpt": "0", "vacctValidDt": expiry.Format("20060102"), "vacctValidTm": expiry.Format("150405"),
 	}
 	// Reserve the draft before contacting the provider. Never expose an unpersisted link.
 	res, err := a.db.ExecContext(ctx, "UPDATE orders SET reference_no=? WHERE id=? AND customer_id=? AND total=? AND status='draft' AND reference_no IS NULL", ref, d.ID, c.ID, d.Total)
@@ -113,7 +119,14 @@ func (a *App) createInvoiceForDraft(ctx context.Context, c Customer, d OrderSumm
 	}
 	return u.String(), nil
 }
+func acknowledgeNicepay(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	fmt.Fprint(w, `{"resultCd":"200","resultMsg":"SUCCESS"}`)
+}
+
 func paymentReturn(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	fmt.Fprint(w, "Status pembayaran akan diverifikasi oleh Kyra. Silakan kembali ke WhatsApp.")
 }
 func (a *App) notification(w http.ResponseWriter, r *http.Request) {
@@ -151,7 +164,7 @@ func (a *App) notification(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if state == "paid" || get("status") != "0" {
-		w.WriteHeader(204)
+		acknowledgeNicepay(w)
 		return
 	}
 	stamp := makassarNow().Format("20060102150405")
@@ -174,7 +187,7 @@ func (a *App) notification(w http.ResponseWriter, r *http.Request) {
 			log.Print("gagal menyimpan riwayat pembayaran")
 		}
 	}
-	w.WriteHeader(204)
+	acknowledgeNicepay(w)
 }
 func (a *App) expireOrders() error {
 	_, err := a.db.Exec("UPDATE orders SET status='expired' WHERE status='awaiting_payment' AND expires_at<=UTC_TIMESTAMP()+INTERVAL 8 HOUR")

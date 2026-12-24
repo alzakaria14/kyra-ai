@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"database/sql"
@@ -78,7 +77,7 @@ func TestPaymentFlow(t *testing.T) {
 		}
 		switch r.URL.Path {
 		case "/nicepay/redirect/v2/registration":
-			if p["paymethod"] != "00" || !json.Valid([]byte(p["cartData"])) || p["merchanttoken"] != fmt.Sprintf("%x", sha256.Sum256([]byte(p["timestamp"]+"mid"+p["referenceno"]+"75000key"))) {
+			if p["userIP"] != "203.0.113.9" || p["billingPostCd"] != "70236" || p["callBackUrl"] == "" || p["dbProcessUrl"] == "" || p["iMid"] != "mid" || p["timeStamp"] == "" || p["referenceNo"] == "" || p["payMethod"] != "00" || !json.Valid([]byte(p["cartData"])) || p["merchantToken"] != fmt.Sprintf("%x", sha256.Sum256([]byte(p["timeStamp"]+"mid"+p["referenceNo"]+"75000key"))) {
 				t.Error("registration")
 			}
 			fmt.Fprint(w, `{"resultCd":"0000","tXid":"a+b","paymentURL":"https://example.org/pay?lang=id"}`)
@@ -94,9 +93,31 @@ func TestPaymentFlow(t *testing.T) {
 	}))
 	defer srv.Close()
 	a := App{client: srv.Client(), db: db, cfg: Config{MID: "mid", MerchantKey: "key", NPURL: srv.URL, Callback: srv.URL, Notification: srv.URL, WAURL: srv.URL, WAKey: "api", WAFrom: "6281"}}
-	link, e := a.createInvoiceForDraft(context.Background(), Customer{ID: 1}, OrderSummary{ID: 1, Total: 75000})
-	if e != nil || link != "https://example.org/pay?lang=id&tXid=a%2Bb" {
-		t.Fatal(link, e)
+	a.cfg.Public = srv.URL
+	link, e := a.checkoutLink(OrderSummary{ID: 1, Total: 75000})
+	if e != nil {
+		t.Fatal(e)
+	}
+	request := func(method, target string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, target, strings.NewReader("postal=70236"))
+		r.RemoteAddr = "127.0.0.1:1234"
+		r.Header.Set("CF-Connecting-IP", "203.0.113.9")
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		a.checkout(w, r)
+		return w
+	}
+	if request("GET", link+"x").Code != 403 {
+		t.Fatal("invalid signature accepted")
+	}
+	if w := request("GET", link); w.Code != 200 || !strings.Contains(w.Body.String(), "Rp75.000") {
+		t.Fatal(w.Code)
+	}
+	for range 2 {
+		w := request("POST", link)
+		if w.Code != 303 || w.Header().Get("Location") != "https://example.org/pay?lang=id&tXid=a%2Bb" {
+			t.Fatal(w.Code, w.Body.String())
+		}
 	}
 	exec("UPDATE orders SET expires_at='2020-01-01'")
 	if e = a.expireOrders(); e != nil {
@@ -112,7 +133,7 @@ func TestPaymentFlow(t *testing.T) {
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		w := httptest.NewRecorder()
 		a.notification(w, r)
-		if amt == "1" && w.Code != 400 || amt != "1" && w.Code != 204 {
+		if amt == "1" && w.Code != 400 || amt != "1" && (w.Code != 200 || !strings.Contains(w.Body.String(), `"resultMsg":"SUCCESS"`)) {
 			t.Fatal(w.Code)
 		}
 	}

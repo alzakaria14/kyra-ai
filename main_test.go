@@ -42,16 +42,13 @@ func TestExpiredPaymentMessageIsFriendly(t *testing.T) {
 	}
 }
 
-func TestKyraScopeGuard(t *testing.T) {
-	products := []Product{{Name: "Kaos Dayak"}}
-	for _, message := range []string{"tolong buatkan program hello world dengan Python", "siapa presiden Indonesia?"} {
-		if isKyraRelevant(message, products, false) {
-			t.Fatalf("pesan di luar tugas toko lolos: %q", message)
+func TestOrderAgreement(t *testing.T) {
+	for _, s := range []string{"sudah sesuai", "Udah sesuai!", "Sudah cocok."} {
+		if !wantsOrderConfirmation(s) || wantsFinalConfirmation(s) {
+			t.Fatalf("expected summary only for %q", s)
 		}
 	}
-	for _, message := range []string{"jual apa aja?", "saya mau Kaos Dayak", "berapa ongkirnya?"} {
-		if !isKyraRelevant(message, products, false) {
-			t.Fatalf("pesan toko justru ditolak: %q", message)
-		}
+	if wantsOrderConfirmation("belum sesuai") {
+		t.Fatal("negative response")
 	}
 }

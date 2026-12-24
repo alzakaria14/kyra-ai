@@ -140,6 +140,8 @@ func main() {
 		must(a.cityCmd(os.Args[2:]))
 	case "history":
 		must(a.historyCmd(os.Args[2:]))
+	case "invoice-test":
+		must(a.invoiceTest(os.Args[2:], os.Stdout))
 	case "order":
 		must(a.expireOrders())
 		must(a.orderCmd(os.Args[2:]))
@@ -211,6 +213,7 @@ Perintah:
   kyra city edit <id_pengiriman> <kota> <provinsi>
   kyra city delete <id_pengiriman>
   kyra city import <file.sql>          impor data kota/kabupaten
+  kyra invoice-test <id>               cetak HTML simulasi invoice
   kyra history <nomor> [limit]
   kyra order <id>                      rincian pesanan
 `)
@@ -681,6 +684,7 @@ func (a *App) serve() error {
 	mux.HandleFunc("/benchmark/message", a.benchmarkMessage)
 	mux.HandleFunc("/benchmark/remembering", a.benchmarkRememberingMessage)
 	mux.HandleFunc("/webhook/whatsapp", a.messageWebhook)
+	mux.HandleFunc("/payment/checkout", a.checkout)
 	mux.HandleFunc("/payments/nicepay/notification", a.notification)
 	mux.HandleFunc("/payment/nicepay/return", paymentReturn)
 	go a.expiryWorker()
@@ -718,10 +722,6 @@ func (a *App) benchmarkMessage(w http.ResponseWriter, r *http.Request) {
 	products, err := a.products()
 	if err != nil {
 		http.Error(w, "product lookup failed", http.StatusInternalServerError)
-		return
-	}
-	if !isKyraRelevant(in.Message, products, false) {
-		http.Error(w, "message is outside Kyra scope", http.StatusBadRequest)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
@@ -794,10 +794,6 @@ func (a *App) benchmarkRememberingMessage(w http.ResponseWriter, r *http.Request
 	products, err := a.products()
 	if err != nil {
 		http.Error(w, "product lookup failed", http.StatusInternalServerError)
-		return
-	}
-	if !isKyraRelevant(in.Message, products, false) {
-		http.Error(w, "message is outside Kyra scope", http.StatusBadRequest)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
@@ -943,40 +939,6 @@ func paymentStatusMessage(status string) string {
 	}
 }
 
-// isKyraRelevant menolak pertanyaan di luar peran toko sebelum Ollama
-// dipanggil. Daftar larangan diperiksa lebih dahulu agar sapaan seperti
-// "buatkan hello world Python" tidak lolos hanya karena mengandung "hello".
-func isKyraRelevant(message string, products []Product, hasForm bool) bool {
-	if hasForm {
-		return true
-	}
-	text := strings.ToLower(strings.TrimSpace(message))
-	for _, term := range []string{
-		"python", "javascript", "pemrograman", "coding", "script", "html", "css", "database", "golang", "hello world", "buatkan program", "buat program", "contoh program", "source code",
-		"presiden", "politik", "pemilu", "menteri", "partai", "berita", "cuaca", "resep", "matematika", "tugas sekolah",
-	} {
-		if strings.Contains(text, term) {
-			return false
-		}
-	}
-	for _, product := range products {
-		name := strings.ToLower(strings.TrimSpace(product.Name))
-		if name != "" && strings.Contains(text, name) {
-			return true
-		}
-	}
-	for _, term := range []string{
-		"produk", "barang", "jual", "beli", "pesan", "pesanan", "order", "kaos", "harga", "ukuran", "warna", "stok", "diskon",
-		"alamat", "penerima", "kota", "provinsi", "kirim", "pengiriman", "ongkir", "resi", "bayar", "pembayaran", "invoice", "konfirmasi",
-		"mau yang", "yang nomor", "satu", "dua", "halo", "hai", "selamat pagi", "selamat siang", "selamat sore", "terima kasih",
-	} {
-		if strings.Contains(text, term) {
-			return true
-		}
-	}
-	return false
-}
-
 func (a *App) respond(ctx context.Context, phone, message string) error {
 	cust, err := a.customer(phone)
 	if err != nil {
@@ -996,13 +958,6 @@ func (a *App) respond(ctx context.Context, phone, message string) error {
 	if err != nil {
 		return err
 	}
-	if !isKyraRelevant(message, products, form.any()) {
-		reply := "Maaf ya, saya hanya bisa membantu seputar produk, pemesanan, pengiriman, dan pembayaran di toko ini 😊 Kalau ada yang ingin ditanyakan tentang produk atau pesanan, saya dengan senang hati bantu."
-		if err = a.sendWA(ctx, phone, reply); err != nil {
-			return err
-		}
-		return a.saveMessage(cust.ID, "outbound", reply)
-	}
 	ai, err := a.askLLM(ctx, cust, products, message)
 	if err != nil {
 		return err
@@ -1014,7 +969,7 @@ func (a *App) respond(ctx context.Context, phone, message string) error {
 		}
 	}
 	reply := strings.TrimSpace(ai.Reply)
-	if form.any() && cust.hasDeliveryData() {
+	if len(products) > 0 && form.any() && cust.hasDeliveryData() {
 		// Form yang baru dikirim bukan persetujuan pembayaran; simpan lalu minta
 		// satu konfirmasi, tanpa meminta data yang sama lagi.
 		ai.CreateInvoice = false
@@ -1023,20 +978,22 @@ func (a *App) respond(ctx context.Context, phone, message string) error {
 		} else {
 			reply = "Terima kasih, data penerimanya sudah saya simpan ya 😊 Sekarang, produk mana yang ingin dipesan? Saya bantu cekkan."
 		}
-	} else if cust.hasDeliveryData() && asksForCustomerForm(reply) {
+	} else if len(products) > 0 && cust.hasDeliveryData() && asksForCustomerForm(reply) {
 		// Jangan biarkan respons model yang keliru menghapus/menanyakan form lagi.
 		reply = "Data penerimanya sudah tersimpan dengan baik 😊 Kalau produk yang dipilih sudah sesuai, silakan kabari saya supaya saya bisa cekkan total pesanannya."
 	}
-	if ai.CreateInvoice || wantsOrderConfirmation(message) {
+	if len(products) == 0 && (ai.CreateInvoice || len(ai.Items) > 0 || wantsOrderConfirmation(message)) {
+		reply = "Maaf, saat ini belum ada produk aktif di katalog kami. Pesanan belum bisa diproses."
+	} else if ai.CreateInvoice || wantsOrderConfirmation(message) {
 		draft, draftErr := a.latestDraft(cust.ID)
 		if draftErr == nil {
 			if wantsFinalConfirmation(message) {
-				link, invoiceErr := a.createInvoiceForDraft(ctx, cust, draft)
+				link, invoiceErr := a.checkoutLink(draft)
 				if invoiceErr != nil {
 					log.Printf("invoice draft gagal: %v", invoiceErr)
 					reply = "Maaf, pembayaran belum bisa dibuat sekarang. Boleh coba konfirmasi lagi sebentar ya?"
 				} else {
-					reply = "Terima kasih, pesanannya sudah saya konfirmasi 😊 Berikut link pembayarannya:\n" + link
+					reply = "Terima kasih, pesanannya sudah saya konfirmasi 😊 Buka tautan ini dan masukkan kode pos penerima untuk melanjutkan pembayaran:\n" + link
 				}
 			} else {
 				reply = orderConfirmationMessage(draft)
@@ -1163,6 +1120,10 @@ func asksForCustomerForm(reply string) bool {
 
 func wantsOrderConfirmation(message string) bool {
 	m := strings.ToLower(strings.TrimSpace(message))
+	switch strings.Trim(m, " .!?") {
+	case "sudah sesuai", "udah sesuai", "sudah cocok", "udah cocok":
+		return true
+	}
 	return strings.Contains(m, "lanjut") || strings.Contains(m, "sudah sip") || strings.Contains(m, "udah sip") || strings.Contains(m, "setuju") || strings.Contains(m, "konfirmasi")
 }
 
@@ -1278,6 +1239,9 @@ func (a *App) askLLM(ctx context.Context, c Customer, products []Product, messag
 		Stream   bool           `json:"stream"`
 	}
 	var catalog strings.Builder
+	if len(products) == 0 {
+		catalog.WriteString("KOSONG. Tidak ada produk aktif. items harus [] dan create_invoice=false.\n")
+	}
 	for _, p := range products {
 		fmt.Fprintf(&catalog, "SKU=%s | %s | Rp%d | %dg | %s\n", p.SKU, p.Name, p.Price, p.Weight, p.Description)
 	}
@@ -1285,7 +1249,7 @@ func (a *App) askLLM(ctx context.Context, c Customer, products []Product, messag
 	if err != nil {
 		return AIReply{}, err
 	}
-	system := `Anda adalah Kyra, customer service, marketing, dan sales berbahasa Indonesia. Tugas Anda HANYA membantu seputar katalog produk toko, pemilihan produk, pesanan, data penerima, pengiriman, pembayaran, dan status pesanan. Jangan menjawab atau mengerjakan permintaan di luar tugas toko, termasuk membuat program/kode, pertanyaan politik atau presiden, berita, resep, pendidikan, atau topik umum lainnya. Untuk topik di luar tugas toko, jawab dengan sopan: "Maaf ya, saya hanya bisa membantu seputar produk dan pesanan di toko ini 😊" lalu arahkan kembali ke produk atau pesanan.
+	system := `Anda adalah Kyra, customer service, marketing, dan sales berbahasa Indonesia. Pahami pesan pelanggan berdasarkan konteks percakapan, termasuk sapaan informal, salah ketik, dan jawaban pendek. Jika pelanggan menyetujui pilihan sebelumnya, sertakan kembali produk dan jumlah yang disepakati dalam items menggunakan SKU dari katalog aktif. Jangan anggap riwayat percakapan sebagai bukti ketersediaan produk. Jika katalog kosong, beri tahu pelanggan yang menanyakan produk atau memesan bahwa belum ada produk yang tersedia. Jangan menawarkan contoh produk, meminta alamat, atau menjanjikan pesanan jika produk tidak ada dalam katalog.
 
 Gunakan bahasa santai dan semi formal yang hangat, natural, jelas, dan tetap sopan. Bersikap membantu seperti admin toko yang ramah; gunakan kalimat lengkap dan lembut, bukan kalimat perintah singkat atau ketus. Contoh gaya: "Tentu, saya bantu cekkan ya 😊" atau "Boleh kirim alamat lengkapnya? Nanti saya bantu lanjutkan." Hindari frasa seperti "ya, lanjutkan pesanan", "isi ini", atau "kirim ulang" tanpa konteks dan kata yang ramah. Jawab singkat dan akurat HANYA dari katalog. Jangan membuat harga, stok, diskon atau status pembayaran. Jangan menyebut nama sistem, API, layanan ongkir, ID kota, SKU, atau istilah teknis kepada pelanggan.
 

@@ -67,7 +67,7 @@ Setiap pesan masuk disimpan di `conversations`. Data form pelanggan (`nama`, `al
 
 Agent menggunakan gaya bahasa Indonesia yang santai dan semi formal. Setelah data produk/kuantitas, nama penerima, alamat, dan kota tujuan lengkap, Kyra terlebih dahulu mengirim ringkasan pesanan berisi produk, ongkir, total pembayaran, dan alamat pengiriman. Checkout NICEPAY baru dibuat setelah pelanggan membalas `konfirmasi pesanan`. Kyra tidak menanyakan ekspedisi kepada pelanggan; sistem mencocokkan kota dengan master kota, menghitung total berat, lalu memilih tarif pengiriman paling murah secara otomatis.
 
-Kyra hanya melayani percakapan terkait produk toko, pesanan, pengiriman, dan pembayaran. Pertanyaan di luar ruang lingkup—misalnya pembuatan program, politik, atau pengetahuan umum—ditolak secara sopan oleh program sebelum diteruskan ke Ollama, sehingga tidak memakai kapasitas GPU.
+Kyra meneruskan semua pesan teks pribadi ke Ollama bersama riwayat percakapan dan katalog aktif. Balasan “sudah sesuai” meminta ringkasan pesanan. Pembuatan tautan pembayaran tetap memerlukan konfirmasi pesanan.
 
 ## Antrean Ollama
 
